@@ -53,3 +53,7 @@ PYTHONPATH=src python -m vnc_texture.cli \
 ```bash
 PYTHONPATH=src pytest -q
 ```
+
+
+
+bài toán của tôi là trích xuất đặc trưng hoạ tiết văn hóa từ ảnh (dùng dataset dataset viet-cultural-vqa) (ví dụ từ 1 bình gốm có họa tiết thì trích xuất được họa tiết từ ảnh bình gốm đó thành 1 ảnh mới). tập trung cho tôi phần trích xuất họa tiết. tìm tất cả các bài báo mới nhất về cách thực hiện (ưu tiên có code). môi trường hiện đang sử dụng là conda activate vnc
