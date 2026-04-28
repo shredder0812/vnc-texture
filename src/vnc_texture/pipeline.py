@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -22,15 +22,34 @@ from .vision import (
 @dataclass
 class PipelineConfig:
     output_size: int = 256
+    strong_motif_score_threshold: float = 2.0
+    prefer_grounding_on_strong: bool = True
+    prefer_sam2_on_strong: bool = True
+
+    # ── local model paths (optional) ──────────────────────────────────────────
+    # If None, the respective model is disabled and the fallback is used.
+    gdino_config: str | None = None
+    gdino_checkpoint: str | None = None
+    sam2_checkpoint: str | None = None
+    sam2_config: str = "sam2_hiera_s"
+    device: str = "cpu"
 
 
 class PatternExtractionPipeline:
     def __init__(self, config: PipelineConfig | None = None) -> None:
         self.config = config or PipelineConfig()
         self.filter = PatternPresenceFilter()
-        self.proposer = GroundingRegionProposer()
+        self.proposer = GroundingRegionProposer(
+            gdino_config=self.config.gdino_config,
+            gdino_checkpoint=self.config.gdino_checkpoint,
+            device=self.config.device,
+        )
         self.segmenter = UnsupervisedPatternSegmenter()
-        self.refiner = MaskRefiner()
+        self.refiner = MaskRefiner(
+            sam2_checkpoint=self.config.sam2_checkpoint,
+            sam2_config=self.config.sam2_config,
+            device=self.config.device,
+        )
 
     def process_sample(
         self,
@@ -54,11 +73,18 @@ class PatternExtractionPipeline:
 
         image = Image.open(image_path).convert("RGB")
 
-        boxes = self.proposer.propose(image, presence.prompts)
+        strong_motif = presence.score >= self.config.strong_motif_score_threshold
+        use_grounding = self.config.prefer_grounding_on_strong and strong_motif
+        boxes = self.proposer.propose(image, presence.prompts, use_grounding=use_grounding)
         clusters = self.segmenter.segment(image)
         cluster_masks = [candidate.mask for candidate in clusters[:4]]
 
-        refined_mask = self.refiner.refine(image, boxes, cluster_masks)
+        refined_mask = self.refiner.refine(
+            image,
+            boxes,
+            cluster_masks,
+            prefer_sam2=self.config.prefer_sam2_on_strong and strong_motif,
+        )
         texture, mask = extract_texture_region(image, refined_mask)
 
         is_valid, metrics = validate_texture(texture, mask)
@@ -85,10 +111,12 @@ class PatternExtractionPipeline:
         mask.save(mask_path)
 
         pattern_type = self._infer_pattern_type(presence.positives)
+        category = sample.get("category") or sample.get("cultural_context", {}).get("cultural_category")
         return {
             "image_id": image_id,
             "status": "extracted",
             "pattern_type": pattern_type,
+            "category": category,
             "texture_path": str(texture_path),
             "mask_path": str(mask_path),
             "guidance_prompts": presence.prompts,
@@ -116,6 +144,8 @@ def process_dataset_json(
     output_dir: Path,
     output_meta: Path,
     config: PipelineConfig | None = None,
+    max_samples: int | None = None,
+    category_whitelist: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     with dataset_json.open("r", encoding="utf-8") as file:
         records = json.load(file)
@@ -129,8 +159,19 @@ def process_dataset_json(
     if not isinstance(records, list):
         raise ValueError("Dataset JSON must be a list of samples or dict with 'data/samples/records'.")
 
+    # Apply optional category whitelist
+    if category_whitelist:
+        wl = {c.lower() for c in category_whitelist}
+        records = [
+            r for r in records
+            if str(r.get("category", "")).lower() in wl
+        ]
+
     pipeline = PatternExtractionPipeline(config=config)
     results: list[dict[str, Any]] = []
+
+    if max_samples is not None:
+        records = records[: int(max_samples)]
 
     for sample in records:
         image_rel = sample.get("image_path")

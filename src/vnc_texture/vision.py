@@ -1,14 +1,17 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
-import importlib
 
 import cv2
 import numpy as np
 from PIL import Image
 from sklearn.cluster import KMeans
 
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Data types
+# ──────────────────────────────────────────────────────────────────────────────
 
 @dataclass
 class TextureCandidate:
@@ -17,56 +20,70 @@ class TextureCandidate:
     repeat_score: float
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Region Proposal: local GroundingDINO with Laplacian fallback
+# ──────────────────────────────────────────────────────────────────────────────
+
 class GroundingRegionProposer:
-    """Weakly-supervised proposal with optional GroundingDINO backend."""
+    """Weakly-supervised region proposal.
 
-    def __init__(self) -> None:
-        self._backend = None
-        try:
-            transformers = importlib.import_module("transformers")
-            AutoModelForZeroShotObjectDetection = getattr(
-                transformers, "AutoModelForZeroShotObjectDetection"
-            )
-            AutoProcessor = getattr(transformers, "AutoProcessor")
+    Priority:
+      1. Local GroundingDINO (from ``GroundingDINO/`` folder) when
+         ``gdino_config`` and ``gdino_checkpoint`` are provided and the
+         ``groundingdino`` package is installed.
+      2. Laplacian-gradient fallback (no model required).
+    """
 
-            model_id = "IDEA-Research/grounding-dino-base"
-            self._processor = AutoProcessor.from_pretrained(model_id)
-            self._backend = AutoModelForZeroShotObjectDetection.from_pretrained(model_id)
-        except Exception:
-            self._backend = None
+    def __init__(
+        self,
+        gdino_config: str | None = None,
+        gdino_checkpoint: str | None = None,
+        device: str = "cpu",
+        box_threshold: float = 0.25,
+        text_threshold: float = 0.20,
+    ) -> None:
+        self._model = None
+        self._box_threshold = box_threshold
+        self._text_threshold = text_threshold
 
-    def propose(self, image: Image.Image, prompts: list[str], min_conf: float = 0.2) -> list[tuple[int, int, int, int]]:
-        if self._backend is not None:
-            return self._propose_grounding_dino(image, prompts, min_conf)
-        return self._fallback_propose(image)
+        if gdino_config and gdino_checkpoint:
+            try:
+                from .model_utils import load_groundingdino  # local import
+                self._model = load_groundingdino(gdino_config, gdino_checkpoint, device=device)
+                print(f"[GroundingDINO] Loaded from {gdino_checkpoint}")
+            except Exception as exc:
+                print(f"[GroundingDINO] Could not load model ({exc}). Using fallback.")
+                self._model = None
 
-    def _propose_grounding_dino(
+    def propose(
         self,
         image: Image.Image,
         prompts: list[str],
-        min_conf: float,
+        use_grounding: bool = True,
     ) -> list[tuple[int, int, int, int]]:
-        import torch
+        if self._model is not None and use_grounding:
+            boxes = self._propose_local_gdino(image, prompts)
+            if boxes:
+                return boxes
+        return self._fallback_propose(image)
 
-        text = ". ".join(prompts)
-        inputs = self._processor(images=image, text=text, return_tensors="pt")
-        with torch.no_grad():
-            outputs = self._backend(**inputs)
-
-        target_sizes = torch.tensor([image.size[::-1]])
-        detections = self._processor.post_process_grounded_object_detection(
-            outputs,
-            inputs.input_ids,
-            box_threshold=min_conf,
-            text_threshold=min_conf,
-            target_sizes=target_sizes,
-        )
-
-        boxes = []
-        for box in detections[0]["boxes"].cpu().numpy().astype(int):
-            x1, y1, x2, y2 = map(int, box.tolist())
-            boxes.append((x1, y1, x2, y2))
-        return boxes
+    def _propose_local_gdino(
+        self,
+        image: Image.Image,
+        prompts: list[str],
+    ) -> list[tuple[int, int, int, int]]:
+        try:
+            from .model_utils import groundingdino_predict
+            return groundingdino_predict(
+                self._model,
+                image,
+                prompts,
+                box_threshold=self._box_threshold,
+                text_threshold=self._text_threshold,
+            )
+        except Exception as exc:
+            print(f"[GroundingDINO] predict failed ({exc}). Using fallback.")
+            return []
 
     @staticmethod
     def _fallback_propose(image: Image.Image) -> list[tuple[int, int, int, int]]:
@@ -87,6 +104,10 @@ class GroundingRegionProposer:
             boxes.append((x, y, x + bw, y + bh))
         return boxes[:6]
 
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Unsupervised Pattern Segmentation (K-means on patch features)
+# ──────────────────────────────────────────────────────────────────────────────
 
 class UnsupervisedPatternSegmenter:
     def __init__(self, patch_size: int = 14, n_clusters: int = 4) -> None:
@@ -169,26 +190,42 @@ class UnsupervisedPatternSegmenter:
         return float(max(0.0, min(1.0, sidelobe / peak * 4.0)))
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Mask Refinement: SAM2 (local) with morphological fallback
+# ──────────────────────────────────────────────────────────────────────────────
+
 class MaskRefiner:
-    """Combine boxes + clusters and optionally refine with SAM."""
+    """Combine boxes + clusters then optionally refine with local SAM2.
 
-    def __init__(self) -> None:
-        self._sam_predictor = None
-        try:
-            segment_anything = importlib.import_module("segment_anything")
-            SamPredictor = getattr(segment_anything, "SamPredictor")
-            sam_model_registry = getattr(segment_anything, "sam_model_registry")
+    SAM2 is attempted first when ``prefer_sam2=True`` and a predictor is
+    available.  Falls back to morphological closing otherwise.
+    """
 
-            model = sam_model_registry["vit_b"](checkpoint="sam_vit_b_01ec64.pth")
-            self._sam_predictor = SamPredictor(model)
-        except Exception:
-            self._sam_predictor = None
+    def __init__(
+        self,
+        sam2_checkpoint: str | None = None,
+        sam2_config: str = "sam2_hiera_s",
+        device: str = "cpu",
+    ) -> None:
+        self._sam2_predictor = None
+
+        if sam2_checkpoint:
+            try:
+                from .model_utils import load_sam2_predictor
+                self._sam2_predictor = load_sam2_predictor(
+                    sam2_checkpoint, sam2_config, device=device
+                )
+                print(f"[SAM2] Loaded from {sam2_checkpoint}")
+            except Exception as exc:
+                print(f"[SAM2] Could not load model ({exc}). Using morphological fallback.")
+                self._sam2_predictor = None
 
     def refine(
         self,
         image: Image.Image,
         boxes: list[tuple[int, int, int, int]],
         candidate_masks: list[np.ndarray],
+        prefer_sam2: bool = False,
     ) -> np.ndarray:
         h, w = image.height, image.width
         combined = np.zeros((h, w), dtype=np.uint8)
@@ -202,21 +239,82 @@ class MaskRefiner:
 
         combined = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
 
-        if self._sam_predictor is None:
+        if prefer_sam2 and self._sam2_predictor is not None:
+            return self._refine_sam2(image, boxes, combined)
+
+        return combined.astype(bool)
+
+    def _refine_sam2(
+        self,
+        image: Image.Image,
+        boxes: list[tuple[int, int, int, int]],
+        combined: np.ndarray,
+    ) -> np.ndarray:
+        if self._sam2_predictor is None:
             return combined.astype(bool)
 
-        arr = np.array(image.convert("RGB"))
-        self._sam_predictor.set_image(arr)
-        best_mask = combined.astype(bool)
+        import torch
+        import numpy as np
 
+        arr = np.array(image.convert("RGB"))
+        try:
+            self._sam2_predictor.set_image(arr)
+        except Exception as exc:
+            print(f"[SAM2] set_image failed ({exc}).")
+            return combined.astype(bool)
+
+        best_mask = combined.astype(bool)
         for box in boxes[:3]:
             x1, y1, x2, y2 = box
-            box_np = np.array([x1, y1, x2, y2])
-            masks, scores, _ = self._sam_predictor.predict(box=box_np, multimask_output=True)
-            idx = int(np.argmax(scores))
-            best_mask = np.logical_or(best_mask, masks[idx])
+            box_np = np.array([[x1, y1, x2, y2]], dtype=np.float32)
+            try:
+                masks, scores, _ = self._sam2_predictor.predict(
+                    box=box_np,
+                    multimask_output=True,
+                )
+                idx = int(np.argmax(scores))
+                best_mask = np.logical_or(best_mask, masks[idx])
+            except Exception as exc:
+                print(f"[SAM2] predict failed for box {box}: {exc}")
+                continue
 
         return best_mask
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Texture helpers
+# ──────────────────────────────────────────────────────────────────────────────
+
+def build_preview_grid(
+    texture_paths: list[str],
+    output_path: str,
+    columns: int = 6,
+    thumb_size: int = 128,
+) -> None:
+    if not texture_paths:
+        return
+
+    images = []
+    for path in texture_paths:
+        try:
+            img = Image.open(path).convert("RGB")
+        except Exception:
+            continue
+        images.append(img.resize((thumb_size, thumb_size)))
+
+    if not images:
+        return
+
+    cols = max(1, columns)
+    rows = (len(images) + cols - 1) // cols
+    grid = Image.new("RGB", (cols * thumb_size, rows * thumb_size), (20, 20, 20))
+
+    for idx, img in enumerate(images):
+        x = (idx % cols) * thumb_size
+        y = (idx // cols) * thumb_size
+        grid.paste(img, (x, y))
+
+    grid.save(output_path)
 
 
 def extract_texture_region(image: Image.Image, mask: np.ndarray) -> tuple[Image.Image, Image.Image]:

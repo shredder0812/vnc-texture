@@ -21,6 +21,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="JSONL file storing extraction metadata.",
     )
     parser.add_argument("--output-size", type=int, default=256, help="Tileable texture size.")
+    parser.add_argument("--max-samples", type=int, default=None, help="Limit number of samples processed.")
+    parser.add_argument(
+        "--strong-motif-score",
+        type=float,
+        default=2.0,
+        help="Score threshold to enable strong-motif guidance.",
+    )
+    parser.add_argument(
+        "--prefer-grounding-on-strong",
+        action="store_true",
+        help="Prefer GroundingDINO when motif score is strong.",
+    )
+    parser.add_argument(
+        "--prefer-sam2-on-strong",
+        action="store_true",
+        help="Prefer SAM 2 for mask refinement when motif score is strong.",
+    )
     return parser
 
 
@@ -32,7 +49,13 @@ def main() -> None:
         images_root=args.images_root,
         output_dir=args.output_dir,
         output_meta=args.output_meta,
-        config=PipelineConfig(output_size=args.output_size),
+        config=PipelineConfig(
+            output_size=args.output_size,
+            strong_motif_score_threshold=args.strong_motif_score,
+            prefer_grounding_on_strong=args.prefer_grounding_on_strong,
+            prefer_sam2_on_strong=args.prefer_sam2_on_strong,
+        ),
+        max_samples=args.max_samples,
     )
 
     extracted = sum(1 for item in results if item.get("status") == "extracted")
